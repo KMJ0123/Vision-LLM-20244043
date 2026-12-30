@@ -8,6 +8,8 @@ WHISPER_MODEL = "whisper.cpp/models/ggml-base.bin"
 RECORD_SECONDS = 2
 
 
+
+
 print("말씀을 시작해 주세요.")
 
 
