@@ -229,7 +229,7 @@ while True:
         continue
 
 
-    # 5. 손 탐지 (검지 끝 = 8번 landmark)
+    # 5. 손 탐지 (손바닥 중심 = 손목 0번, 검지 뿌리 5번, 새끼 뿌리 17번의 평균)
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     hand_result = hand_detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
 
@@ -239,12 +239,16 @@ while True:
         continue
 
     hand = hand_result.hand_landmarks[0]
-    finger = (hand[8].x * w, hand[8].y * h)
+
+    # 손가락을 접거나 펴도 거의 안 움직이는 세 점이라 위치가 덜 흔들림
+    palm_x = (hand[0].x + hand[5].x + hand[17].x) / 3
+    palm_y = (hand[0].y + hand[5].y + hand[17].y) / 3
+    palm = (palm_x * w, palm_y * h)
 
 
     # 6. 방향 계산 (x 먼저 맞추고 y 맞추기)
-    dx = target_pos[0] - finger[0]
-    dy = target_pos[1] - finger[1]
+    dx = target_pos[0] - palm[0]
+    dy = target_pos[1] - palm[1]
 
     if phase == "x":
         distance = abs(dx)
@@ -301,9 +305,9 @@ while True:
 
 
     # 9. 화면 출력
-    cv2.circle(output_frame, (int(finger[0]), int(finger[1])), 10, (0, 0, 255), -1)
+    cv2.circle(output_frame, (int(palm[0]), int(palm[1])), 10, (0, 0, 255), -1)
     cv2.circle(output_frame, (int(target_pos[0]), int(target_pos[1])), 10, (0, 255, 0), -1)
-    cv2.line(output_frame, (int(finger[0]), int(finger[1])), (int(target_pos[0]), int(target_pos[1])), (255, 255, 0), 2)
+    cv2.line(output_frame, (int(palm[0]), int(palm[1])), (int(target_pos[0]), int(target_pos[1])), (255, 255, 0), 2)
     cv2.putText(output_frame, f"{phase} {status} {direction} {distance:.0f}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
 
     cv2.imshow("Edge Vision", output_frame)
