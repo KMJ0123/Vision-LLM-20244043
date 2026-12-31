@@ -15,9 +15,9 @@ from ultralytics import YOLO
 YOLO_MODEL_PATH = "src/models/YOLO/yolo11n_int8.engine"
 HAND_MODEL_PATH = "src/models/MediaPipe/hand_landmarker.task"
 
-SCENE_PATH = "src/output/scene.json"    
-TARGET_PATH = "src/output/target.json" 
-GUIDE_PATH = "src/output/guide.json" 
+SCENE_PATH = "src/output/scene.json"     # 비전 -> 음성 : 지금 책상 위 물건
+TARGET_PATH = "src/output/target.json"   # 음성 -> 비전 : 찾을 물건
+GUIDE_PATH = "src/output/guide.json"     # 비전 -> 음성 : 안내 상태
 
 BEEP_PATH = "src/audio/beep.wav"
 BEEP_LONG_PATH = "src/audio/beep_long.wav"
@@ -29,27 +29,40 @@ OBJECT_NAMES = {
     "cell phone": "휴대폰",
 }
 
-TOLERANCE = 40     # 손가락과 물건 중심 차이
-MAX_DIST = 600     # 삐 간격 계산할 때 쓰는 최대 거리
-SPEAK_TIME = 4     # 안내 멘트가 나오는 동안 삐 소리를 쉬는 시간
+TOLERANCE = 25     # 손바닥과 물건 중심 차이가 이 값(픽셀) 안이면 맞춘 걸로 봄 (640x480 기준)
+MAX_DIST = 400     # 삐 간격 계산할 때 쓰는 최대 거리
+WRONG_DIST = 20    # 1초 전보다 이만큼 멀어지면 wrong
 
+# YOLO가 찾을 클래스 번호만 지정 (COCO: 64 mouse, 65 remote, 67 cell phone)
+TARGET_CLASSES = [64, 65, 67]
+SPEAK_TIME = 3     # 안내 멘트가 나오는 동안 삐 소리를 쉬는 시간 (초)
+
+
+# 임시 파일에 다 쓰고 나서 실제 파일로 교체 (06강 방식)
 def save_json(path, data):
     temp_path = path + ".tmp"
+
     with open(temp_path, "w", encoding="utf-8") as file:
         json.dump(data, file, ensure_ascii=False, indent=4)
+
     os.replace(temp_path, path)
 
+
+# 삐 소리 wav 파일 만들기 (880Hz 사인파)
 def make_beep(path, seconds):
     rate = 16000
     t = np.arange(int(rate * seconds)) / rate
     sound = (np.sin(2 * np.pi * 880 * t) * 10000).astype(np.int16)
+
     with wave.open(path, "wb") as file:
         file.setnchannels(1)
         file.setsampwidth(2)
         file.setframerate(rate)
         file.writeframes(sound.tobytes())
 
+
 def play(path):
+    # Popen은 소리가 끝날 때까지 기다리지 않아서 카메라 화면이 안 멈춤
     subprocess.Popen(["aplay", "-q", path])
 
 
@@ -58,15 +71,20 @@ last_guide = None
 speak_until = 0
 
 
+# 안내 상태가 바뀔 때만 guide.json에 씀
 def send_guide(status, direction=None):
     global guide_id, last_guide, speak_until
+
     if (status, direction) == last_guide:
         return
+
     last_guide = (status, direction)
     guide_id += 1
     speak_until = time.time() + SPEAK_TIME
+
     save_json(GUIDE_PATH, {"id": guide_id, "status": status, "direction": direction})
     print("[guide]", status, direction)
+
 
 os.makedirs("src/output", exist_ok=True)
 os.makedirs("src/audio", exist_ok=True)
@@ -84,7 +102,7 @@ pipeline = (
     "nvarguscamerasrc sensor-id=0 ! "
     "video/x-raw(memory:NVMM), width=1280, height=720, framerate=30/1 ! "
     "nvvidconv ! "
-    "video/x-raw, format=BGRx ! "
+    "video/x-raw, width=640, height=480, format=BGRx ! "   # 640x480으로 줄여서 메모리, 속도 절약
     "videoconvert ! "
     "video/x-raw, format=BGR ! "
     "queue leaky=downstream max-size-buffers=1 ! "
@@ -97,14 +115,14 @@ if not cap.isOpened():
     print("카메라를 열 수 없습니다.")
     exit()
 
-# 최근 15프레임 동안 잡힌 물건
+
+# 최근 15프레임 동안 잡힌 물건 (한 프레임만 보고 판단하면 자주 틀려서)
 recent_classes = deque(maxlen=15)
 last_scene_time = 0
 
 # 찾을 물건 관련 변수
 target = None
 target_pos = None
-last_seen_time = 0
 phase = "x"
 
 # 프로그램 시작 전에 남아있던 target.json은 무시
@@ -132,15 +150,16 @@ while True:
     if cv2.waitKey(1) & 0xFF == ord("q"):
         break
 
-    frame = cv2.flip(frame, 0)
+    frame = cv2.flip(frame, -1)   # 위아래 + 좌우 뒤집기 (사용자 기준 방향에 맞춤)
     h, w = frame.shape[:2]
 
 
-    # 객체 탐지
+    # 1. YOLO 객체 탐지
     results = yolo.predict(
         source=frame,
         conf=0.4,
         iou=0.5,
+        classes=TARGET_CLASSES,
         verbose=False,
     )
 
@@ -148,7 +167,7 @@ while True:
     output_frame = result.plot()
 
 
-    # 책상 위 물건 목록 저장
+    # 2. 책상 위 물건 목록 저장 (최근 15프레임 중 8번 이상 잡힌 물건만)
     found_classes = set()
 
     for box in result.boxes:
@@ -172,46 +191,49 @@ while True:
         last_scene_time = time.time()
 
 
-    # 찾을 물건이 새로 들어왔는지 확인 
+    # 3. 찾을 물건이 새로 들어왔는지 확인 (target.json 수정 시간 비교)
     if os.path.exists(TARGET_PATH):
         modified = os.path.getmtime(TARGET_PATH)
+
         if modified != target_modified:
             target_modified = modified
+
             with open(TARGET_PATH, "r", encoding="utf-8") as file:
-                target = json.load(file)["target"]  
+                target = json.load(file)["target"]   # None이면 안내 끝
 
             target_pos = None
-            last_seen_time = 0
             phase = "x"
             last_guide = None
             print("[target]", target)
+
 
     if target is None:
         cv2.imshow("Edge Vision", output_frame)
         continue
 
 
-    # 찾을 물건 위치
+    # 4. 찾을 물건 위치 (여러 개면 confidence 제일 높은 것, 처음 한 번만 잡고 고정)
     target_boxes = []
 
     for box in result.boxes:
         if result.names[int(box.cls[0].item())] == target:
             target_boxes.append(box)
 
-    if len(target_boxes) > 0:
+    # 아직 위치를 못 잡았을 때만 YOLO로 찾고, 한 번 잡으면 끝까지 고정
+    # (손에 가려지거나 박스가 흔들려도 안내가 안정적)
+    if target_pos is None and len(target_boxes) > 0:
         best_box = max(target_boxes, key=lambda box: float(box.conf[0].item()))
         x1, y1, x2, y2 = best_box.xyxy[0].cpu().tolist()
         target_pos = ((x1 + x2) / 2, (y1 + y2) / 2)
-        last_seen_time = time.time()
+        print("[위치 고정]", target_pos)
 
-    # 손에 가려서 안 보일 수 있으니 3초 동안은 마지막으로 본 위치 사용
-    if target_pos is None or time.time() - last_seen_time > 3:
+    if target_pos is None:
         send_guide("lost")
         cv2.imshow("Edge Vision", output_frame)
         continue
 
 
-    # 손 탐지 
+    # 5. 손 탐지 (손바닥 중심 = 손목 0번, 검지 뿌리 5번, 새끼 뿌리 17번의 평균)
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     hand_result = hand_detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
 
@@ -222,12 +244,13 @@ while True:
 
     hand = hand_result.hand_landmarks[0]
 
+    # 손가락을 접거나 펴도 거의 안 움직이는 세 점이라 위치가 덜 흔들림
     palm_x = (hand[0].x + hand[5].x + hand[17].x) / 3
     palm_y = (hand[0].y + hand[5].y + hand[17].y) / 3
     palm = (palm_x * w, palm_y * h)
 
 
-    # 방향 계산
+    # 6. 방향 계산 (x 먼저 맞추고 y 맞추기)
     dx = target_pos[0] - palm[0]
     dy = target_pos[1] - palm[1]
 
@@ -241,9 +264,11 @@ while True:
             check_time = 0
             continue
 
+        # 카메라 방향에 따라 반대로 나오면 left, right 바꾸기
         direction = "right" if dx > 0 else "left"
 
     else:
+        # y로 움직이다 옆으로 많이 밀리면 다시 x부터
         if abs(dx) > TOLERANCE * 2:
             phase = "x"
             check_time = 0
@@ -261,9 +286,9 @@ while True:
         direction = "forward" if dy < 0 else "back"
 
 
-    # 잘못 움직이는지 확인
+    # 7. 잘못 움직이는지 확인 (1초 전보다 WRONG_DIST 넘게 멀어지면 wrong)
     if time.time() - check_time > 1:
-        if check_time != 0 and distance > check_distance + 30:
+        if check_time != 0 and distance > check_distance + WRONG_DIST:
             status = "wrong"
         else:
             status = "move"
@@ -274,7 +299,7 @@ while True:
     send_guide(status, direction)
 
 
-    # 삐 소리
+    # 8. 삐 소리 (가까울수록 간격이 짧아짐)
     interval = distance / MAX_DIST * 0.8
     interval = min(0.8, max(0.08, interval))
 
@@ -283,7 +308,7 @@ while True:
         last_beep_time = time.time()
 
 
-    # 화면 출력
+    # 9. 화면 출력
     cv2.circle(output_frame, (int(palm[0]), int(palm[1])), 10, (0, 0, 255), -1)
     cv2.circle(output_frame, (int(target_pos[0]), int(target_pos[1])), 10, (0, 255, 0), -1)
     cv2.line(output_frame, (int(palm[0]), int(palm[1])), (int(target_pos[0]), int(target_pos[1])), (255, 255, 0), 2)
