@@ -16,7 +16,10 @@ PIPER_MODEL = ROOT / "src/models/Piper/ko_KR-kss-medium.onnx"
 GEMMA_MODEL = ROOT / "src/models/Gemma4/google_gemma-4-E2B-it-Q4_K_M.gguf"
 
 MIC_DEVICE = "plughw:2,0"   # arecord -l 로 확인한 번호로 수정
-WAKE_WORDS = ["엣지", "에지"]  # Whisper가 에지로 적을 때도 있음
+# 시동어: 젯슨아
+# Whisper가 "제스", "체스"처럼 조금씩 다르게 적어서, 앞 두 글자의 초성이 ㅈㅅ(ㅉㅅ, ㅊㅅ 포함)이면 시동어로 본다
+WAKE_CHOSUNG = [("ㅈ", "ㅅ"), ("ㅉ", "ㅅ"), ("ㅊ", "ㅅ")]
+CHOSUNG = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
 
 # 시연에 사용할 YOLO 클래스와 한국어 이름 (vision.py와 같게)
 OBJECT_NAMES = {
@@ -74,7 +77,9 @@ def speech_to_text(seconds=5, use_beep=True):
             encoding="utf-8",
             check=True,
         )
-    return result.stdout.strip()
+    text = result.stdout.strip()
+    print("[인식]", text if text else "(아무것도 못 알아들음)")
+    return text
 
 
 @lru_cache(maxsize=24)
@@ -127,19 +132,42 @@ def items_text(items):
     return "현재 책상에서 찾을 수 있는 물건이 보이지 않아요."
 
 
+def chosung(char):
+    """한글 한 글자의 초성을 돌려준다. 한글이 아니면 None."""
+    code = ord(char) - 0xAC00
+    if 0 <= code <= 11171:
+        return CHOSUNG[code // 588]
+    return None
+
+
+def split_wake_word(text):
+    """시동어로 시작하면 (True, 시동어 뒤의 말), 아니면 (False, 원래 말)."""
+    text = normalize(text)
+
+    # Whisper가 영어로 적는 경우
+    if text.lower().startswith("jetson"):
+        return True, text[6:].removeprefix("아").removeprefix("야")
+
+    if len(text) >= 2 and (chosung(text[0]), chosung(text[1])) in WAKE_CHOSUNG:
+        rest = text[2:]
+        return True, rest.removeprefix("아").removeprefix("야").removeprefix("이")
+
+    return False, text
+
+
 def wait_for_wake_word():
     """시동어가 들릴 때까지 2초씩 계속 듣는다. 시동어 뒤에 붙은 말이 있으면 돌려준다."""
-    print("시동어 대기 중...")
+    print("시동어(젯슨아) 대기 중...")
     while True:
-        heard = normalize(speech_to_text(seconds=2, use_beep=False))
-        for word in WAKE_WORDS:
-            if word in heard:
-                rest = heard.split(word, 1)[1]
-                return rest.removeprefix("야").removeprefix("아")
+        heard = speech_to_text(seconds=2, use_beep=False)
+        found, rest = split_wake_word(heard)
+        if found:
+            print("[시동어 인식됨]")
+            return rest
 
 
 def listen_command():
-    """시동어 → 삐 → 명령. '엣지야 리모컨 찾아줘'를 한 번에 말한 경우도 처리한다."""
+    """시동어 → 삐 → 명령. '젯슨아 리모컨 찾아줘'를 한 번에 말한 경우도 처리한다."""
     rest = wait_for_wake_word()
     if len(rest) >= 2:
         return rest
@@ -162,10 +190,7 @@ def ask_yes_no(question):
 
 def select_target(text, llm):
     """사용자 요청을 YOLO 클래스 한 개로 변환한다. 모르는 물건이면 None."""
-    command = normalize(text)
-    for word in WAKE_WORDS:
-        command = command.split(word, 1)[-1]
-    command = command.removeprefix("야")
+    _, command = split_wake_word(text)
     if not command:
         return None
 
@@ -244,7 +269,7 @@ def run_dialogue(get_scene, guide_events, llm=None):
     items = visible_items(get_scene())
     text_to_speech("안녕하세요. 저는 물건 찾기 시스템 엣지입니다.")
     text_to_speech(items_text(items))
-    text_to_speech("엣지야라고 부른 뒤 찾으실 물건을 말씀해 주세요.")
+    text_to_speech("젯슨아라고 부른 뒤 찾으실 물건을 말씀해 주세요.")
 
     skip_wake = False   # 바로 앞에서 질문했으면 시동어 없이 삐 소리 후 바로 듣는다
 
